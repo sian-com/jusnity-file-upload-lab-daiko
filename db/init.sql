@@ -59,8 +59,26 @@ CREATE TABLE uploads (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-GRANT SELECT, INSERT, UPDATE ON accounts TO lab_app;
--- 作成記録は追記だけ（アプリから書き換え・削除できない）
-GRANT SELECT, INSERT ON admin_account_events, uploads TO lab_app;
-GRANT SELECT ON orders TO lab_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO lab_app;
+-- 管理者の作成は、この関数を通したときだけ（アカウントの行と作成記録を必ず同じ取引で書く）。
+-- 作る人（p_actor）が作成記録のある owner でなければ拒否する。関数は所有者（postgres）の権限で動く
+CREATE FUNCTION lab_create_admin(p_login TEXT, p_display TEXT, p_token TEXT, p_actor TEXT) RETURNS VOID
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM accounts a
+        JOIN admin_account_events e ON e.login_id = a.login_id AND e.event_type = 'created'
+        WHERE a.login_id = p_actor AND a.role = 'owner' AND a.is_active
+    ) THEN
+        RAISE EXCEPTION 'actor_not_registered_owner' USING ERRCODE = '42501';
+    END IF;
+    INSERT INTO accounts (login_id, display_name, role, api_token) VALUES (p_login, p_display, 'admin', p_token);
+    INSERT INTO admin_account_events (login_id, event_type, actor_login_id) VALUES (p_login, 'created', p_actor);
+END;
+$$;
+REVOKE ALL ON FUNCTION lab_create_admin(TEXT, TEXT, TEXT, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION lab_create_admin(TEXT, TEXT, TEXT, TEXT) TO lab_app;
+
+-- アプリのロール lab_app は読み取りが中心。accounts・作成記録・注文へ直接は書けない（作成は上の関数だけ）
+GRANT SELECT ON accounts, admin_account_events, orders TO lab_app;
+-- アップロードの記録だけは追記する（書き換え・削除はできない）
+GRANT SELECT, INSERT ON uploads TO lab_app;

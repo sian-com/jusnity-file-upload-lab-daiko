@@ -30,6 +30,9 @@ services:
       - "8000"
     volumes:
       - upload_data:/data/uploads
+    # setuid などで権限を上げられないようにする（read_only・cap_drop はラボでは付けていない。README 参照）
+    security_opt:
+      - "no-new-privileges:true"
     networks:
       - appnet
       - dbnet

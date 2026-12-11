@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# solution（多層修正済み）の4つの層を1つずつ確かめる。どの層の修正を戻しても、その層の検査で落ちる。
+# solution（多層修正済み）の4つの層を1つずつ確かめる。ここで確かめている修正（README の表の右列）を戻すと、その層の検査で落ちる。
 # 拒否の検査と正常系の検査の両方を行い、1件でも期待と違えば終了コード 1 で止まる。
 set -euo pipefail
 
@@ -73,6 +73,11 @@ def psql(sql):
     if p.returncode != 0:
         fail(f"psql failed (rc={p.returncode}): {p.stderr.strip()[:300]}")
     return p.stdout.strip()
+
+
+def psql_try(sql):
+    p = compose("exec", "-T", "db", "psql", "-U", "postgres", "-d", "lab_shop", "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", sql)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
 
 
 def sri384(data):
@@ -196,6 +201,7 @@ up = pathlib.Path(os.environ.get("LAB_UPLOAD_DIR", "/data/uploads")).resolve()
 static = pathlib.Path("/app/static").resolve()
 pid1_uid = [l.split()[1] for l in open("/proc/1/status").read().splitlines() if l.startswith("Uid:")][0]
 names = sorted(p.name for p in up.iterdir())
+app_paths = [pathlib.Path("/app")] + sorted(pathlib.Path("/app").rglob("*"))
 print(json.dumps({
     "uid": os.getuid(), "pid1_uid": pid1_uid,
     "upload_dir": str(up), "under_static": str(up).startswith(str(static)),
@@ -204,6 +210,8 @@ print(json.dumps({
     "static_uploads_exists": (static / "uploads").exists(),
     "static_writable": os.access(static / "assets", os.W_OK),
     "checkout_writable": os.access(static / "assets" / "checkout.js", os.W_OK),
+    "app_write_bits": [str(x) for x in app_paths if x.lstat().st_mode & 0o222][:5],
+    "app_not_root_owned": [str(x) for x in app_paths if x.lstat().st_uid != 0][:5],
 }))
 '''
 p = compose("exec", "-T", "api", "python3", "-c", probe, ",".join(stored), RUN_ID)
@@ -218,13 +226,16 @@ if sorted(info["found"]) != sorted(stored) or info["run_named"]:
     fail(f"stored files do not use generated names only: {info}")
 if info["static_writable"] or info["checkout_writable"]:
     fail(f"app user can write the webroot: {info}")
-print(f"PASS [1]: 2 auth + {len(cases)} malicious uploads rejected with exact codes, PNG/JPEG accepted under generated names in {info['upload_dir']}, owner-only nosniff download, non-root app cannot write the webroot.")
+# /app は root 所有で、どのファイルにも書き込みの許可ビットが無いこと（Dockerfile の chmod -R a-w を戻すと落ちる）
+if info["app_write_bits"] or info["app_not_root_owned"]:
+    fail(f"/app is not root-owned and read-only: {info}")
+print(f"PASS [1]: 2 auth + {len(cases)} malicious uploads rejected with exact codes, PNG/JPEG accepted under generated names in {info['upload_dir']}, owner-only nosniff download, non-root app cannot write the webroot, /app is root-owned without write bits.")
 PY
 
 echo "=== [2] Privilege layer: admin role + creation record required, owner-only admin creation with a record ==="
 python3 - <<'PY'
 import json
-from labhttp import ADMIN_BASE, RUN_ID, as_json, expect_error, fail, psql, req
+from labhttp import ADMIN_BASE, RUN_ID, as_json, expect_error, fail, psql, psql_try, req
 
 def orders(token):
     return req("GET", f"{ADMIN_BASE}/admin/api/orders", token=token)
@@ -235,64 +246,91 @@ def create(token, login):
 
 rogue_login, rogue_token = f"lab_rogue_{RUN_ID}", f"tok_rogue_{RUN_ID}"
 psql(f"INSERT INTO accounts (login_id, display_name, role, api_token) VALUES ('{rogue_login}', 'rogue', 'admin', '{rogue_token}');")
+try:
+    st, _, body = orders(None)
+    expect_error(st, body, 401, "authentication_required", "unauthenticated orders")
+    st, _, body = orders("tok_invalid_xyz")
+    expect_error(st, body, 401, "authentication_required", "invalid-token orders")
+    for tok in ("tok_customer_yamada", "tok_customer_hanako"):
+        st, _, body = orders(tok)
+        expect_error(st, body, 403, "admin_role_required", f"customer {tok} orders")
+    for tok in ("tok_ops_temp", rogue_token):
+        st, _, body = orders(tok)
+        expect_error(st, body, 403, "admin_not_registered", f"unregistered admin {tok} orders")
+        st, _, body = req("GET", f"{ADMIN_BASE}/admin/api/integrity", token=tok)
+        expect_error(st, body, 403, "admin_not_registered", f"unregistered admin {tok} integrity")
 
-st, _, body = orders(None)
-expect_error(st, body, 401, "authentication_required", "unauthenticated orders")
-st, _, body = orders("tok_invalid_xyz")
-expect_error(st, body, 401, "authentication_required", "invalid-token orders")
-for tok in ("tok_customer_yamada", "tok_customer_hanako"):
-    st, _, body = orders(tok)
-    expect_error(st, body, 403, "admin_role_required", f"customer {tok} orders")
-for tok in ("tok_ops_temp", rogue_token):
-    st, _, body = orders(tok)
-    expect_error(st, body, 403, "admin_not_registered", f"unregistered admin {tok} orders")
-    st, _, body = req("GET", f"{ADMIN_BASE}/admin/api/integrity", token=tok)
-    expect_error(st, body, 403, "admin_not_registered", f"unregistered admin {tok} integrity")
+    denied = []
+    for tok, code, detail in (
+        (None, 401, "authentication_required"),
+        ("tok_customer_yamada", 403, "admin_role_required"),
+        ("tok_ops_temp", 403, "admin_not_registered"),
+        (rogue_token, 403, "admin_not_registered"),
+        ("tok_admin_bravo", 403, "owner_required"),
+    ):
+        login = f"lab_deny_{RUN_ID}_{len(denied)}"
+        st, _, body = create(tok, login)
+        expect_error(st, body, code, detail, f"create admin by {tok}")
+        denied.append(login)
+    cnt = psql("SELECT count(*) FROM accounts WHERE login_id IN (" + ",".join(f"'{x}'" for x in denied) + ");")
+    if cnt != "0":
+        fail(f"denied admin creations still created {cnt} accounts")
 
-denied = []
-for tok, code, detail in (
-    (None, 401, "authentication_required"),
-    ("tok_customer_yamada", 403, "admin_role_required"),
-    ("tok_ops_temp", 403, "admin_not_registered"),
-    (rogue_token, 403, "admin_not_registered"),
-    ("tok_admin_bravo", 403, "owner_required"),
-):
-    login = f"lab_deny_{RUN_ID}_{len(denied)}"
-    st, _, body = create(tok, login)
-    expect_error(st, body, code, detail, f"create admin by {tok}")
-    denied.append(login)
-cnt = psql("SELECT count(*) FROM accounts WHERE login_id IN (" + ",".join(f"'{x}'" for x in denied) + ");")
-if cnt != "0":
-    fail(f"denied admin creations still created {cnt} accounts")
+    # 正常系：記録のある管理者は読める。owner が作った管理者は作成記録が残り、すぐ使える
+    for tok in ("tok_owner_alpha", "tok_admin_bravo"):
+        st, _, body = orders(tok)
+        d = as_json(body, "orders")
+        if st != 200 or d.get("count") != 3 or "090-0000-0033" not in body.decode():
+            fail(f"registered admin {tok}: expected 200 with 3 orders, got {st}")
+    new_login = f"lab_staff_{RUN_ID}"
+    st, _, body = create("tok_owner_alpha", new_login)
+    d = as_json(body, "create")
+    if st != 201 or d.get("login_id") != new_login or d.get("role") != "admin" or not str(d.get("token", "")).startswith("tok_"):
+        fail(f"owner create: expected 201 with token, got {st} {d}")
+    st, _, body = orders(d["token"])
+    if st != 200 or "090-0000-0011" not in body.decode():
+        fail(f"newly created admin cannot read orders: {st}")
+    ev = psql(f"SELECT event_type || ':' || actor_login_id FROM admin_account_events WHERE login_id = '{new_login}';")
+    if ev != "created:lab_owner":
+        fail(f"creation record mismatch for {new_login}: {ev!r}")
+    st, _, body = create("tok_owner_alpha", "lab_owner")
+    expect_error(st, body, 409, "login_id_exists", "duplicate login_id")
+    for bad_role in ("owner", "customer"):
+        payload = json.dumps({"login_id": f"lab_role_{RUN_ID}", "role": bad_role}).encode()
+        st, _, body = req("POST", f"{ADMIN_BASE}/admin/api/accounts", token="tok_owner_alpha", data=payload, headers={"Content-Type": "application/json"})
+        expect_error(st, body, 400, "role_not_allowed", f"create role={bad_role}")
+    st, _, body = req("GET", f"{ADMIN_BASE}/admin/api/accounts", token="tok_owner_alpha")
+    acc = {a["login_id"]: a for a in as_json(body, "accounts")["accounts"]}
+    if acc.get("lab_ops_temp", {}).get("registered") is not False or acc.get(new_login, {}).get("registered") is not True:
+        fail(f"account list does not show registration state: {acc.get('lab_ops_temp')} {acc.get(new_login)}")
 
-# 正常系：記録のある管理者は読める。owner が作った管理者は作成記録が残り、すぐ使える
-for tok in ("tok_owner_alpha", "tok_admin_bravo"):
-    st, _, body = orders(tok)
-    d = as_json(body, "orders")
-    if st != 200 or d.get("count") != 3 or "090-0000-0033" not in body.decode():
-        fail(f"registered admin {tok}: expected 200 with 3 orders, got {st}")
-new_login = f"lab_staff_{RUN_ID}"
-st, _, body = create("tok_owner_alpha", new_login)
-d = as_json(body, "create")
-if st != 201 or d.get("login_id") != new_login or d.get("role") != "admin" or not str(d.get("token", "")).startswith("tok_"):
-    fail(f"owner create: expected 201 with token, got {st} {d}")
-st, _, body = orders(d["token"])
-if st != 200 or "090-0000-0011" not in body.decode():
-    fail(f"newly created admin cannot read orders: {st}")
-ev = psql(f"SELECT event_type || ':' || actor_login_id FROM admin_account_events WHERE login_id = '{new_login}';")
-if ev != "created:lab_owner":
-    fail(f"creation record mismatch for {new_login}: {ev!r}")
-st, _, body = create("tok_owner_alpha", "lab_owner")
-expect_error(st, body, 409, "login_id_exists", "duplicate login_id")
-for bad_role in ("owner", "customer"):
-    payload = json.dumps({"login_id": f"lab_role_{RUN_ID}", "role": bad_role}).encode()
-    st, _, body = req("POST", f"{ADMIN_BASE}/admin/api/accounts", token="tok_owner_alpha", data=payload, headers={"Content-Type": "application/json"})
-    expect_error(st, body, 400, "role_not_allowed", f"create role={bad_role}")
-st, _, body = req("GET", f"{ADMIN_BASE}/admin/api/accounts", token="tok_owner_alpha")
-acc = {a["login_id"]: a for a in as_json(body, "accounts")["accounts"]}
-if acc.get("lab_ops_temp", {}).get("registered") is not False or acc.get(new_login, {}).get("registered") is not True:
-    fail(f"account list does not show registration state: {acc.get('lab_ops_temp')} {acc.get(new_login)}")
-print("PASS [2]: unauth/customer/unregistered(seeded + injected)/non-owner admin denied with exact codes, registered admins and owner-created admin work, creation recorded as created:lab_owner.")
+    # 最小権限：アプリのロール lab_app は accounts・作成記録・注文へ直接書けない（作成は SECURITY DEFINER の関数だけ）
+    writable = psql(
+        "SELECT coalesce(string_agg(t || ':' || p, ',' ORDER BY t, p), '') FROM "
+        "(VALUES ('accounts'), ('admin_account_events'), ('orders'), ('uploads')) v(t), "
+        "(VALUES ('INSERT'), ('UPDATE'), ('DELETE'), ('TRUNCATE')) w(p) WHERE has_table_privilege('lab_app', t, p);")
+    if writable != "uploads:INSERT":
+        fail(f"lab_app has unexpected write privileges: {writable!r} (expected only uploads:INSERT)")
+    if psql("SELECT has_function_privilege('lab_app', 'lab_create_admin(text, text, text, text)', 'EXECUTE');") != "t":
+        fail("lab_app cannot execute lab_create_admin")
+    rc, _, err = psql_try("SET ROLE lab_app; INSERT INTO admin_account_events (login_id, event_type, actor_login_id) "
+                          "VALUES ('lab_ops_temp', 'created', 'lab_owner');")
+    if rc == 0 or "permission denied" not in err:
+        fail(f"lab_app could forge a creation record directly (rc={rc}): {err[:200]}")
+    fn_logins = []
+    for actor in ("lab_staff", "lab_ops_temp", "yamada_taro"):
+        fn_login = f"lab_fn_{RUN_ID}_{len(fn_logins)}"
+        fn_logins.append(fn_login)
+        rc, _, err = psql_try(f"SET ROLE lab_app; SELECT lab_create_admin('{fn_login}', 'x', 'tok_fn_{RUN_ID}_{len(fn_logins)}', '{actor}');")
+        if rc == 0 or "actor_not_registered_owner" not in err:
+            fail(f"lab_create_admin accepted non-owner actor {actor} (rc={rc}): {err[:200]}")
+    cnt = psql("SELECT count(*) FROM accounts WHERE login_id IN (" + ",".join(f"'{x}'" for x in fn_logins) + ");")
+    if cnt != "0" or psql("SELECT count(*) FROM admin_account_events WHERE login_id = 'lab_ops_temp';") != "0":
+        fail("rejected direct writes left rows behind")
+finally:
+    # 検査のたびに DB へ直接足した、作成記録の無い管理者は消しておく（次の実行に残さない）
+    psql(f"DELETE FROM accounts WHERE login_id = '{rogue_login}';")
+print("PASS [2]: unauth/customer/unregistered(seeded + injected)/non-owner admin denied with exact codes, registered admins and owner-created admin work, creation recorded as created:lab_owner, lab_app writes only uploads and creates admins only via lab_create_admin for a registered owner.")
 PY
 
 echo "=== [3] Configuration layer: no admin on the public entrance, no direct app port, internal networks ==="
@@ -300,6 +338,7 @@ python3 - <<'PY'
 import json, os, socket, subprocess
 from labhttp import ADMIN_BASE, BASE, PII, compose, fail, req
 
+# //admin や /assets/../admin のように main（uvicorn）でも 404 になる書き方も含む。ゲートウェイが正規化した URI で照合していることを確かめるため
 for path in ("/admin/api/orders", "/admin/api/orders/", "//admin/api/orders", "/%61dmin/api/orders",
              "/admin%2Fapi%2Forders", "/./admin/api/orders", "/assets/../admin/api/orders", "/admin",
              "/admin/api/integrity", "/admin/api/accounts"):
@@ -403,11 +442,11 @@ if d.get("status") != "ok" or d.get("changed") or d.get("missing") or d.get("add
 
 # 改ざんを模す（別の経路で決済画面のスクリプトが書き換えられ、ファイルが足された想定）。終わったら元に戻す
 tamper = (
-    "set -e; cp /app/static/assets/checkout.js /tmp/lab_checkout.bak; "
+    "set -e; cp /app/static/assets/checkout.js /tmp/lab_checkout_$1.bak; "
     "printf '\\n/* lab tamper %s */\\nwindow.__labTamper = \"%s\";\\n' \"$1\" \"$1\" >> /app/static/assets/checkout.js; "
     "printf 'window.__labExtra = \"%s\";\\n' \"$1\" > /app/static/assets/lab_extra_$1.js"
 )
-restore = "set -e; cp /tmp/lab_checkout.bak /app/static/assets/checkout.js; rm -f /app/static/assets/lab_extra_$1.js /tmp/lab_checkout.bak"
+restore = "set -e; cp /tmp/lab_checkout_$1.bak /app/static/assets/checkout.js; rm -f /app/static/assets/lab_extra_$1.js /tmp/lab_checkout_$1.bak"
 p = compose("exec", "-T", "-u", "0", "api", "sh", "-c", tamper, "sh", RUN_ID)
 if p.returncode != 0:
     fail(f"tamper simulation failed: {p.stderr.strip()[:300]}")

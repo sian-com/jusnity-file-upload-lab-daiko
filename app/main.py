@@ -4,7 +4,7 @@ solution ブランチは4つの層を直した構成です。実在のサービ�
 - コード層：アップロードはログインした利用者だけ。拡張子の許可リストと先頭バイトの一致を確かめ、
   アプリが作った名前で公開ディレクトリの外（/data/uploads）に保存し、本人だけが nosniff 付きで取り出せる
 - 権限層：管理APIは admin / owner のロールで、かつ作成記録（admin_account_events）のある管理者だけ。
-  管理者の作成は owner だけに許し、同じ取引の中で作成記録を書く
+  管理者の作成は owner だけに許し、DB の関数（lab_create_admin）で同じ取引の中で作成記録を書く
 - 構成層：公開の入口から /admin/ を外し、直通ポートを閉じる（docker-compose.yml / gateway/nginx.conf）
 - 運用層：決済画面に CSP と SRI を付け、ビルド時の基準値（integrity_manifest.json）と今のファイルを突き合わせる
 """
@@ -148,12 +148,17 @@ async def upload_design(request: Request, filename: str = "", authorization: str
         raise HTTPException(status_code=400, detail="invalid_filename")
     with open(dest, "xb") as f:
         f.write(body)
-    with get_conn() as conn:
-        conn.execute(
-            "INSERT INTO uploads (upload_id, owner_account_id, stored_name, content_type, byte_size) "
-            "VALUES (%s, %s, %s, %s, %s)",
-            (upload_id, acct["account_id"], stored_name, content_type, len(body)),
-        )
+    try:
+        with get_conn() as conn:
+            conn.execute(
+                "INSERT INTO uploads (upload_id, owner_account_id, stored_name, content_type, byte_size) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (upload_id, acct["account_id"], stored_name, content_type, len(body)),
+            )
+    except Exception:
+        # 記録を書けなかったファイルは残さない（持ち主の分からないファイルを置いたままにしない）
+        dest.unlink(missing_ok=True)
+        raise
     return {"upload_id": upload_id, "url": f"/api/uploads/{upload_id}", "content_type": content_type, "byte_size": len(body)}
 
 
@@ -224,17 +229,15 @@ def create_admin(body: NewAdmin, authorization: str | None = Header(default=None
     token = "tok_" + secrets.token_hex(12)
     try:
         with get_conn() as conn:
-            with conn.transaction():
-                conn.execute(
-                    "INSERT INTO accounts (login_id, display_name, role, api_token) VALUES (%s, %s, 'admin', %s)",
-                    (body.login_id, body.display_name, token),
-                )
-                conn.execute(
-                    "INSERT INTO admin_account_events (login_id, event_type, actor_login_id) VALUES (%s, 'created', %s)",
-                    (body.login_id, actor["login_id"]),
-                )
+            # アプリのロールは accounts・作成記録へ直接書けない。DB の関数が、アカウントの行と作成記録を同じ取引で書く
+            conn.execute(
+                "SELECT lab_create_admin(%s, %s, %s, %s)",
+                (body.login_id, body.display_name, token, actor["login_id"]),
+            )
     except psycopg.errors.UniqueViolation:
         raise HTTPException(status_code=409, detail="login_id_exists")
+    except psycopg.errors.InsufficientPrivilege:
+        raise HTTPException(status_code=403, detail="owner_required")
     return {"login_id": body.login_id, "role": "admin", "token": token}
 
 
