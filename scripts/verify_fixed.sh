@@ -119,8 +119,8 @@ fi
 
 echo "=== [1] Code layer: upload requires login, allowlist + signature, generated name, outside the webroot ==="
 python3 - <<'PY'
-import json, urllib.parse
-from labhttp import BASE, RUN_ID, as_json, compose, expect_error, fail, make_jpeg, make_png, req
+import atexit, json, os, urllib.parse
+from labhttp import BASE, RUN_ID, as_json, compose, expect_error, fail, make_jpeg, make_png, psql, req
 
 def up(name, data, token="tok_customer_yamada"):
     return req("POST", f"{BASE}/api/uploads?filename={urllib.parse.quote(name, safe='')}", token=token, data=data,
@@ -169,6 +169,20 @@ if st != 200 or checkout_after != checkout_before:
 
 # 正常系：PNG と JPEG は受け付け、アプリが作った名前で本人だけが取り出せる
 stored = []
+
+
+def cleanup_uploads():
+    # 検査でアップロードした記録とファイルは消しておく（次の実行に残さない。途中で止まっても atexit で消す）
+    ids = list(stored)
+    stored.clear()
+    if not ids:
+        return
+    psql("DELETE FROM uploads WHERE upload_id IN (" + ",".join(f"'{i}'" for i in ids) + ");")
+    compose("exec", "-T", "-u", "0", "api", "sh", "-c",
+            'for i in "$@"; do rm -f "${LAB_UPLOAD_DIR:-/data/uploads}/$i".*; done', "sh", *ids)
+
+
+atexit.register(cleanup_uploads)
 for name, data, ctype in ((f"card_{RUN_ID}.PNG", png, "image/png"), (f"photo_{RUN_ID}.jpeg", make_jpeg(RUN_ID), "image/jpeg")):
     st, _, body = up(name, data)
     if st != 201:
@@ -229,7 +243,35 @@ if info["static_writable"] or info["checkout_writable"]:
 # /app は root 所有で、どのファイルにも書き込みの許可ビットが無いこと（Dockerfile の chmod -R a-w を戻すと落ちる）
 if info["app_write_bits"] or info["app_not_root_owned"]:
     fail(f"/app is not root-owned and read-only: {info}")
-print(f"PASS [1]: 2 auth + {len(cases)} malicious uploads rejected with exact codes, PNG/JPEG accepted under generated names in {info['upload_dir']}, owner-only nosniff download, non-root app cannot write the webroot, /app is root-owned without write bits.")
+# DB への記録に失敗したら、保存したファイルを残さないこと（lab_app の INSERT 権限を一時的に外して確かめ、必ず戻す）
+COUNT_FILES = "import os; print(len(os.listdir(os.environ.get('LAB_UPLOAD_DIR', '/data/uploads'))))"
+
+def count_files():
+    p = compose("exec", "-T", "api", "python3", "-c", COUNT_FILES)
+    if p.returncode != 0:
+        fail(f"cannot count stored files: {p.stderr.strip()[:300]}")
+    return int(p.stdout.strip().splitlines()[-1])
+
+files_before = count_files()
+psql("REVOKE INSERT ON uploads FROM lab_app;")
+try:
+    st, _, body = up(f"rec_{RUN_ID}.png", png)
+finally:
+    psql("GRANT INSERT ON uploads TO lab_app;")
+if st != 500:
+    fail(f"upload while the DB record fails: expected 500, got {st} {body[:200]!r}")
+files_after = count_files()
+if files_after != files_before:
+    fail(f"a file was left behind after the DB record failed ({files_before} -> {files_after})")
+st, _, body = up(f"rec2_{RUN_ID}.png", png)
+if st != 201:
+    fail(f"upload after restoring the grant: expected 201, got {st}")
+stored.append(as_json(body, "upload after restoring the grant")["upload_id"])
+
+cleanup_uploads()
+if count_files() != files_before - 2:
+    fail("uploaded test files were not cleaned up")
+print(f"PASS [1]: 2 auth + {len(cases)} malicious uploads rejected with exact codes, PNG/JPEG accepted under generated names in {info['upload_dir']}, owner-only nosniff download, non-root app cannot write the webroot, /app is root-owned without write bits, a failed DB record leaves no file, test uploads cleaned up.")
 PY
 
 echo "=== [2] Privilege layer: admin role + creation record required, owner-only admin creation with a record ==="
@@ -245,6 +287,7 @@ def create(token, login):
     return req("POST", f"{ADMIN_BASE}/admin/api/accounts", token=token, data=payload, headers={"Content-Type": "application/json"})
 
 rogue_login, rogue_token = f"lab_rogue_{RUN_ID}", f"tok_rogue_{RUN_ID}"
+new_login = f"lab_staff_{RUN_ID}"
 psql(f"INSERT INTO accounts (login_id, display_name, role, api_token) VALUES ('{rogue_login}', 'rogue', 'admin', '{rogue_token}');")
 try:
     st, _, body = orders(None)
@@ -282,7 +325,6 @@ try:
         d = as_json(body, "orders")
         if st != 200 or d.get("count") != 3 or "090-0000-0033" not in body.decode():
             fail(f"registered admin {tok}: expected 200 with 3 orders, got {st}")
-    new_login = f"lab_staff_{RUN_ID}"
     st, _, body = create("tok_owner_alpha", new_login)
     d = as_json(body, "create")
     if st != 201 or d.get("login_id") != new_login or d.get("role") != "admin" or not str(d.get("token", "")).startswith("tok_"):
@@ -303,6 +345,10 @@ try:
     acc = {a["login_id"]: a for a in as_json(body, "accounts")["accounts"]}
     if acc.get("lab_ops_temp", {}).get("registered") is not False or acc.get(new_login, {}).get("registered") is not True:
         fail(f"account list does not show registration state: {acc.get('lab_ops_temp')} {acc.get(new_login)}")
+    # 検査で作った管理者は無効化すると使えなくなる（有効なトークンを残さない）
+    psql(f"UPDATE accounts SET is_active = FALSE WHERE login_id = '{new_login}';")
+    st, _, body = orders(d["token"])
+    expect_error(st, body, 401, "authentication_required", "deactivated admin orders")
 
     # 最小権限：アプリのロール lab_app は accounts・作成記録・注文へ直接書けない（作成は SECURITY DEFINER の関数だけ）
     writable = psql(
@@ -328,9 +374,10 @@ try:
     if cnt != "0" or psql("SELECT count(*) FROM admin_account_events WHERE login_id = 'lab_ops_temp';") != "0":
         fail("rejected direct writes left rows behind")
 finally:
-    # 検査のたびに DB へ直接足した、作成記録の無い管理者は消しておく（次の実行に残さない）
-    psql(f"DELETE FROM accounts WHERE login_id = '{rogue_login}';")
-print("PASS [2]: unauth/customer/unregistered(seeded + injected)/non-owner admin denied with exact codes, registered admins and owner-created admin work, creation recorded as created:lab_owner, lab_app writes only uploads and creates admins only via lab_create_admin for a registered owner.")
+    # 検査のたびに DB へ直接足した、作成記録の無い管理者と、owner が作った検査用の管理者（作成記録ごと）は消しておく（次の実行に残さない）
+    psql(f"DELETE FROM accounts WHERE login_id IN ('{rogue_login}', '{new_login}');")
+    psql(f"DELETE FROM admin_account_events WHERE login_id = '{new_login}';")
+print("PASS [2]: unauth/customer/unregistered(seeded + injected)/non-owner admin denied with exact codes, registered admins and owner-created admin work, creation recorded as created:lab_owner, deactivated admin gets 401, lab_app writes only uploads and creates admins only via lab_create_admin for a registered owner.")
 PY
 
 echo "=== [3] Configuration layer: no admin on the public entrance, no direct app port, internal networks ==="
