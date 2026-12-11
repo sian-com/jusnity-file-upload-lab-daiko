@@ -18,8 +18,8 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱性のある構成だけ** ＋ `scripts/reproduce.sh` | 問題の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
-| `solution` | **多層修正済みの構成** ＋ `scripts/verify_fixed.sh` | 修正後の答え合わせ（`git checkout solution` で確認） |
+| `main` | **脆弱性のある構成だけ** ＋ `scripts/reproduce.sh` | 問題の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
+| `solution`（現在） | **多層修正済みの構成** ＋ `scripts/verify_fixed.sh` | 修正後の答え合わせ（`git checkout solution` で確認） |
 
 ## 構成図（`main` ブランチ）
 
@@ -52,7 +52,7 @@
 - **OS / シェル**：macOS / Linux（Windows は WSL2）
 - **Docker / Docker Compose v2**：Docker Engine 28.0.0 以降（`docker version --format '{{.Server.Version}}'` で確認）
 - **コマンド**：`curl`、`bash`、`python3`（3.10 以降）
-- **ポート**：環境変数 `LAB_PORT`（既定 `21840`）と `LAB_DIRECT_PORT`（既定 `21841`）で変えられます。`.env` ではなくシェルの環境変数で、Compose とスクリプトの両方に渡してください。
+- **ポート**：環境変数 `LAB_PORT`（既定 `21840`）、`LAB_DIRECT_PORT`（既定 `21841`。`solution` では閉じていることを確かめるだけ）、`LAB_ADMIN_PORT`（既定 `21842`。`solution` の管理用の入口）で変えられます。`.env` ではなくシェルの環境変数で、Compose とスクリプトの両方に渡してください。
 - スクリプトはこのラボの `/ready` の識別子（`jusnity-upload-shop-lab`）を最大40秒待って確かめ、別のサービスが同じポートにいたら止まります。
 
 ## 演習の手順
@@ -84,6 +84,25 @@ docker compose up -d --build
 ./scripts/verify_fixed.sh
 docker compose down -v
 ```
+
+## `solution` の修正内容と検証の範囲
+
+`scripts/verify_fixed.sh` は4つの層を別々に確かめます。どの層の修正を戻しても、その層の検査で終了コード 1 になります。拒否の検査と正常系の検査を両方行い、目印の文字列は実行のたびに変えます。最後に `ALL FIXED VERIFICATION CHECKS PASSED` を出します。
+
+| 層 | 修正 | `verify_fixed.sh` で確かめること |
+|---|---|---|
+| コード層 | `app/main.py` のアップロード：ログイン必須、拡張子の許可リスト（`.png` `.jpg` `.jpeg`）と先頭バイトの一致、2MiB まで、保存名はアプリが作った32桁の16進数、保存先は公開ディレクトリの外の `/data/uploads`（名前付きボリューム）、取り出しは本人だけ（`nosniff`・`sandbox` の CSP 付き）。`app/Dockerfile` でアプリを非 root（UID 10001）にし、`/app` を書き込み不可にした | 未認証・不正トークンは `401`。`.js` `.html` `.svg` `.php`・二重拡張子・拡張子なし・`../`・`\`・絶対パス・先頭が `.`・中身と拡張子の不一致・空・2MiB 超の15通りを決まった状態コードと本文で拒否。`checkout.js` が変わらないこと。PNG と JPEG は `201` で受け付け、本人だけが同じバイト列を取り出せ、他の利用者は `404`。保存名に利用者の指定した名前が残らないこと。アプリが root でなく公開ディレクトリに書けないこと |
+| 権限層 | 管理APIは `admin` / `owner` のロールで、かつ `admin_account_events` に作成記録のある管理者だけ。管理者の作成は `owner` だけで、同じ取引の中で作成記録を書く。`db/init.sql` で作成記録はアプリから追記だけ（UPDATE・DELETE 不可）、注文はアプリから読み取りだけにした | 未認証 `401`、顧客 `403`、作成記録の無い管理者（最初からいる `lab_ops_temp` と、検査のたびに DB へ直接足す管理者）`403`、`owner` 以外の管理者による作成 `403`、拒否した作成で行が増えないこと。記録のある管理者は注文を読め、`owner` が作った管理者はすぐ使え、作成記録が `created:lab_owner` で1件だけ残ること |
+| 構成層 | `gateway/nginx.conf` で公開の入口から `/admin/` を外し、管理用の入口（`127.0.0.1:21842`）を分けた。`docker-compose.yml` でアプリの直通ポートを閉じ、アプリと DB を `internal: true` のネットワークだけにつないだ | 公開の入口で `/admin/` の10通りの書き方（`/%61dmin/`・`//admin/`・`/admin%2F`・`/./admin/`・`/assets/../admin/` など）が個人情報なしの `404`。管理用の入口では管理APIが使え、店頭・決済画面・アップロードは `404`。直通ポートに接続できないこと。公開しているのはゲートウェイの2つのポートだけで、どちらも `127.0.0.1` に限ること。アプリと DB のネットワークがすべて internal であること |
+| 運用層 | `app/make_manifest.py` でビルド時に配信ファイル（`main.py`・`static/`・`templates/`）の SHA-384 を基準値として記録し、`/checkout` の SRI はその基準値から付ける。`/checkout` に CSP（`script-src` `connect-src` `form-action` は `'self'` だけ）を付け、`GET /admin/api/integrity` で基準値と今のファイルを突き合わせる | CSP の各指定、`integrity` の値と配信されるファイルの一致、改ざん前は `ok`。root でコンテナに入り `checkout.js` に1行足しファイルを1つ増やすと `tampered`（変わったファイルと増えたファイルを名指し）になり、SRI の値が基準値のまま（ブラウザは改ざんされたスクリプトを実行しない）であること。元に戻すと `ok` に戻ること |
+
+確かめていないこと・教材の範囲：
+
+- 管理用の入口は別のポートに分けただけで、接続できる端末の制限（VPN や接続元の制限）は実環境の設定で行う想定です。ラボでは確かめていません。
+- アプリと DB は internal のネットワークだけにつながることを `docker inspect` で確かめていますが、外向きの通信が届かないことの実測はしていません。
+- 画像の中身の再エンコードやウイルス検査（OWASP の推奨にある）は入れていません。先頭バイトの一致だけでは、画像として正しいことまでは保証しません。
+- 改ざん検知は `GET /admin/api/integrity` を呼んだときに突き合わせる仕組みで、定期的な実行や通知は入れていません（実環境では定期実行と通知が要ります）。基準値はイメージの中にあるので、コンテナの root を取られると基準値ごと書き換えられます。
+- 最小権限：アプリの DB ロール `lab_app` は `accounts` の SELECT・INSERT・UPDATE、`admin_account_events` と `uploads` の SELECT・INSERT、`orders` の SELECT、シーケンスの USAGE・SELECT が残ります（`orders` の全列を読めます）。
 
 ## 参照した技術基準
 

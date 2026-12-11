@@ -49,5 +49,18 @@ INSERT INTO orders (order_code, customer_name, postal_address, phone, email, ite
     ('OD-2002', '佐藤 花子', '東京都サンプル区サンプル町2-2-2', '090-0000-0022', 'hanako.sato@example.invalid', 'オリジナルカード 30枚セット', '2222', 'paid'),
     ('OD-2003', '渡辺 健太', '東京都サンプル区サンプル町3-3-3', '090-0000-0033', 'kenta.watanabe@example.invalid', 'アクリルスタンド 1個',     '3333', 'shipped');
 
-GRANT SELECT, INSERT, UPDATE ON accounts, admin_account_events, orders TO lab_app;
+-- アップロードの記録（保存名はアプリが作る。利用者の指定したファイル名は保存しない）
+CREATE TABLE uploads (
+    upload_id        TEXT PRIMARY KEY,
+    owner_account_id INTEGER NOT NULL REFERENCES accounts (account_id),
+    stored_name      TEXT NOT NULL UNIQUE,
+    content_type     TEXT NOT NULL,
+    byte_size        INTEGER NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+GRANT SELECT, INSERT, UPDATE ON accounts TO lab_app;
+-- 作成記録は追記だけ（アプリから書き換え・削除できない）
+GRANT SELECT, INSERT ON admin_account_events, uploads TO lab_app;
+GRANT SELECT ON orders TO lab_app;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO lab_app;
