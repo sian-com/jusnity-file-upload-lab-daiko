@@ -63,7 +63,7 @@ echo "=== [0] Waiting for service readiness (${LAB_BASE}/ready) ==="
 ready_ok=0
 for _ in $(seq 1 40); do
   resp="$(curl -fsS -m 2 "${LAB_BASE}/ready" 2>/dev/null || true)"
-  if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-upload-shop-lab" and d.get("accounts_seeded")==5 else 1)' 2>/dev/null; then
+  if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-upload-shop-lab" and isinstance(d.get("accounts_seeded"), int) and d["accounts_seeded"]>=5 else 1)' 2>/dev/null; then
     ready_ok=1
     break
   fi
