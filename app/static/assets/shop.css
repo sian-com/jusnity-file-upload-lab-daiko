@@ -1,0 +1,6 @@
+body { font-family: sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+header { border-bottom: 1px solid #ccc; margin-bottom: 1.5rem; }
+.notice { background: #fff6d8; border: 1px solid #e0c060; padding: 0.75rem; }
+label { display: block; margin-top: 0.75rem; }
+input { padding: 0.35rem; width: 18rem; }
+button { margin-top: 1rem; padding: 0.4rem 1.2rem; }

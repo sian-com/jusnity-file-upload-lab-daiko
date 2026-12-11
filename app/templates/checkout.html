@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <title>決済画面（教材・架空）</title>
+  <link rel="stylesheet" href="/assets/shop.css">
+</head>
+<body>
+  <header><h1>決済画面（教材・架空）</h1></header>
+  <p class="notice">教材のテストページです。実在のカード番号を入力しないでください。入力値はどこにも送信しません。</p>
+  <form id="lab-checkout-form" autocomplete="off">
+    <label>カード名義 <input id="card-holder" name="card_holder" value="YAMADA TARO"></label>
+    <label>カード番号 <input id="card-number" name="card_number" inputmode="numeric"></label>
+    <label>有効期限 <input id="card-exp" name="card_exp" placeholder="MM/YY"></label>
+    <label>セキュリティコード <input id="card-cvc" name="card_cvc" inputmode="numeric"></label>
+    <button type="submit">確認する</button>
+  </form>
+  <p id="lab-checkout-message"></p>
+  <script src="/assets/checkout.js"></script>
+</body>
+</html>
